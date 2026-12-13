@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+# slowhc: instalador y menú de SlowDNS (servidor compatible con dnstt, para HTTP Custom y apps parecidas).
+#
+#   Instalar:  bash <(curl -fsSL https://raw.githubusercontent.com/Messsiuuu/slowDNSHC/main/slowhc)
+#   Menú:      slowhc
+#   Ayuda:     slowhc --help
+set -uo pipefail
+
+REPO_RAW="https://raw.githubusercontent.com/Messsiuuu/slowDNSHC/main"
+VERSION="1.0"
+PROG_VERSION="12/12/2026"
+BIN_NOMBRE="slowdns-amd64"
+BIN_SHA256="4b4456d6f8852ddd295c94b1515b3c09e6ba7a1fe29293d496bf3a763b0a71f2"
+
+SERVICIO=slowhc
+USUARIO=slowhc
+MARCA=slowhc
+DIR_BIN=/opt/slowhc
+DIR_ETC=/etc/slowhc
+CONF=$DIR_ETC/slowhc.conf
+MENU=/usr/local/bin/slowhc
+UNIDAD=/etc/systemd/system/$SERVICIO.service
+CLAVE_GUARDADA=/root/slowhc-clave
+
+AUTO=0 MANTENER=0 TMPD=""
+ARG_DOMINIO="" ARG_PUERTO="" ARG_IP="" ARG_CLAVE=""
+DOMINIO="" PUERTO="" IP=""
+if [ -t 1 ]; then V=$'\e[32m' R=$'\e[31m' A=$'\e[33m' B=$'\e[1m' X=$'\e[0m'; else V="" R="" A="" B="" X=""; fi
+
+error() { printf '%sError:%s %s\n' "$R" "$X" "$*" >&2; exit 1; }
+aviso() { printf '%s%s%s\n' "$A" "$*" "$X"; }
+ok() { printf '%s✓%s %s\n' "$V" "$X" "$*"; }
+
+preguntar() {  # texto, valor por defecto, variable donde guardar la respuesta
+	local r=""
+	if [ "$AUTO" = 1 ]; then printf -v "$3" '%s' "$2"; return 0; fi
+	if [ -n "$2" ]; then read -r -p "$1 [$2]: " r </dev/tty || error "Cancelado."
+	else read -r -p "$1: " r </dev/tty || error "Cancelado."; fi
+	printf -v "$3" '%s' "${r:-$2}"
+}
+
+confirmar() {  # texto, s|n por defecto. Con --si la respuesta es siempre sí.
+	local r="" d=${2:-n}
+	[ "$AUTO" = 1 ] && return 0
+	if [ "$d" = s ]; then read -r -p "$1 [S/n]: " r </dev/tty || return 1
+	else read -r -p "$1 [s/N]: " r </dev/tty || return 1; fi
+	[[ "${r:-$d}" =~ ^[sSyY] ]]
+}
+
+instalado() { [ -f "$CONF" ] && [ -f "$UNIDAD" ]; }
+
+leer_conf() {
+	[ -f "$CONF" ] || return 1
+	local k v
+	while IFS='=' read -r k v; do
+		case "$k" in DOMINIO) DOMINIO=$v ;; PUERTO) PUERTO=$v ;; IP) IP=$v ;; esac
+	done < "$CONF"
+	[ -n "$DOMINIO" ] && [ -n "$PUERTO" ] && [ -n "$IP" ]
+}
+
+requisitos() {
+	[ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] || error "Hace falta Linux con systemd."
+	case "$(uname -m)" in x86_64|amd64) ;; *) error "El programa es para servidores x86_64 (este es $(uname -m))." ;; esac
+	local c
+	for c in systemctl journalctl ss ip sha256sum useradd runuser install; do
+		command -v "$c" >/dev/null || error "Falta el comando $c."
+	done
+	command -v curl >/dev/null || command -v wget >/dev/null || error "Falta curl (apt install curl)."
+}
+
+bajar() {  # url, destino
+	if command -v curl >/dev/null; then curl -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1"
+	else wget -q --timeout=15 -O "$2" "$1"; fi
+}
+
+preparar_tmp() {
+	TMPD=$(mktemp -d) || error "No pude crear una carpeta temporal."
+	trap 'rm -rf "${TMPD:-/nonexistent}"' EXIT
+}
+
+traer_archivos() {  # deja en $TMPD el menú (slowhc) y el programa (slowdns), verificados
+	local aca huella
+	aca=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || aca=""
+	if [ -n "$aca" ] && [ -f "$aca/slowhc" ] && [ -f "$aca/bin/$BIN_NOMBRE" ]; then
+		cp "$aca/slowhc" "$TMPD/slowhc" && cp "$aca/bin/$BIN_NOMBRE" "$TMPD/slowdns" || error "No pude copiar los archivos de $aca."
+	else
+		echo "Bajando slowhc…"
+		bajar "$REPO_RAW/slowhc" "$TMPD/slowhc" && bajar "$REPO_RAW/bin/$BIN_NOMBRE" "$TMPD/slowdns" \
+			|| error "No pude bajar los archivos de $REPO_RAW"
+	fi
+	bash -n "$TMPD/slowhc" 2>/dev/null || error "El menú vino incompleto o roto; no instalé nada."
+	huella=$(sed -n 's/^BIN_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' "$TMPD/slowhc" | head -n1)
+	[ -n "$huella" ] && [ "$(sha256sum "$TMPD/slowdns" | cut -d' ' -f1)" = "$huella" ] \
+		|| error "El programa no coincide con su huella (sha256); no instalé nada."
+}
+
+detectar_ip() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'; }
+
+es_privada() { [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
+
+ip_publica() {  # para los registros DNS: si la IP es privada (servidor detrás de NAT), averigua la pública
+	local p=""
+	if es_privada "$1" && command -v curl >/dev/null; then p=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null); fi
+	if [[ "$p" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then echo "$p"; else echo "$1"; fi
+}
+
+dominio_valido() {
+	local d=$1 e partes
+	[ ${#d} -le 253 ] || return 1
+	IFS=. read -r -a partes <<< "$d"
+	[ ${#partes[@]} -ge 3 ] || return 1
+	for e in "${partes[@]}"; do [[ "$e" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1; done
+}
+
+configurar() {
+	local def=""
+	if [ -f /root/slowdns/slowdns.env ]; then
+		def=$(sed -n 's/^SLOWDNS_DOMAIN="\{0,1\}\([A-Za-z0-9.-]*\)"\{0,1\}$/\1/p' /root/slowdns/slowdns.env | head -n1)
+	fi
+	DOMINIO=$ARG_DOMINIO
+	while :; do
+		[ -n "$DOMINIO" ] || preguntar "Dominio NS del túnel (ej: ns.tudominio.com)" "$def" DOMINIO
+		DOMINIO=${DOMINIO,,}; DOMINIO=${DOMINIO%.}
+		dominio_valido "$DOMINIO" && break
+		[ "$AUTO" = 1 ] && error "Dominio inválido: '$DOMINIO'. Tiene que ser algo como ns.tudominio.com"
+		aviso "Ese dominio no sirve: tiene que ser algo como ns.tudominio.com"; DOMINIO=""
+	done
+	PUERTO=$ARG_PUERTO
+	[ -n "$PUERTO" ] || preguntar "Puerto local al que va el túnel (SSH)" 22 PUERTO
+	[[ "$PUERTO" =~ ^[0-9]{1,5}$ ]] && [ "$PUERTO" -ge 1 ] && [ "$PUERTO" -le 65535 ] || error "Puerto inválido: $PUERTO"
+	[ -n "$(ss -Hltn "sport = :$PUERTO" 2>/dev/null)" ] || aviso "Ojo: ahora no hay nada escuchando en el puerto $PUERTO."
+	IP=${ARG_IP:-$(detectar_ip)}
+	[[ "$IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || error "No pude detectar la IP del servidor; pasala con --ip."
+	ip -4 -o addr show | grep -qF " inet $IP/" || error "La IP $IP no está en este servidor."
+}
+
+viejo_slowdns() {  # SlowDNS de otro instalador ocupando el mismo puerto
+	[ -f /etc/systemd/system/slowdns.service ] || return 0
+	systemctl is-active --quiet slowdns || systemctl is-enabled --quiet slowdns 2>/dev/null || return 0
+	aviso "Hay otro SlowDNS instalado (servicio slowdns) y usa el mismo puerto 53."
+	confirmar "¿Lo desactivo para usar este? (no borro sus archivos)" s || error "Los dos juntos no pueden andar. No cambié nada."
+	systemctl disable --now slowdns >/dev/null 2>&1 || error "No pude desactivar el servicio slowdns."
+	ok "SlowDNS anterior desactivado (sus archivos quedan donde estaban)."
+}
+
+revisar_puerto() {
+	systemctl stop "$SERVICIO" 2>/dev/null
+	local ocupado
+	ocupado=$(ss -Hlunp 'sport = :53' 2>/dev/null | awk -v ip="$IP" '{a = $4; sub(/:53$/, "", a); if (a == ip || a == "0.0.0.0" || a == "*" || a == "[::]") print}')
+	[ -z "$ocupado" ] && return 0
+	printf '%s\n' "$ocupado"
+	error "El puerto 53 ya lo usa otro programa (arriba). Liberalo y volvé a correr slowhc."
+}
+
+crear_usuario() {
+	id -u "$USUARIO" >/dev/null 2>&1 && return 0
+	useradd --system --no-create-home --home-dir /nonexistent --shell "$(command -v nologin || echo /bin/false)" "$USUARIO" \
+		|| error "No pude crear el usuario $USUARIO."
+}
+
+poner_archivos() {  # reemplazo atómico: no rompe un menú o un programa que esté corriendo
+	install -d -m 0755 "$DIR_BIN" || error "No pude crear $DIR_BIN."
+	install -m 0755 "$TMPD/slowdns" "$DIR_BIN/.slowdns.nuevo" && mv -f "$DIR_BIN/.slowdns.nuevo" "$DIR_BIN/slowdns" \
+		|| error "No pude instalar el programa."
+	install -m 0755 "$TMPD/slowhc" "$MENU.nuevo" && mv -f "$MENU.nuevo" "$MENU" || error "No pude instalar el menú."
+}
+
+preparar_clave() {
+	install -d -o root -g "$USUARIO" -m 0750 "$DIR_ETC" || error "No pude crear $DIR_ETC."
+	if [ -s "$DIR_ETC/server.key" ]; then
+		chown root:"$USUARIO" "$DIR_ETC/server.key" && chmod 0640 "$DIR_ETC/server.key"
+		return 0
+	fi
+	local origen=$ARG_CLAVE f t
+	if [ -z "$origen" ]; then
+		for f in "$CLAVE_GUARDADA/server.key" /root/slowdns/server.key /etc/slowdns/server.key; do
+			[ -s "$f" ] || continue
+			confirmar "Encontré la clave de una instalación anterior ($f). ¿La uso? Así no cambia nada en la app" s && origen=$f
+			break
+		done
+	fi
+	if [ -n "$origen" ]; then
+		grep -qxE '[0-9a-fA-F]{64}' "$origen" 2>/dev/null || error "La clave $origen no tiene el formato esperado."
+		install -o root -g "$USUARIO" -m 0640 "$origen" "$DIR_ETC/server.key" || error "No pude copiar la clave."
+		f="$(dirname "$origen")/server.pub"
+		if [ -s "$f" ]; then install -m 0644 "$f" "$DIR_ETC/server.pub"; fi
+		ok "Uso la clave de $origen."
+		return 0
+	fi
+	# Clave nueva: la genera el usuario sin privilegios, nunca root.
+	t=$(mktemp -d) && chown "$USUARIO" "$t" || error "No pude preparar la clave."
+	runuser -u "$USUARIO" -- "$DIR_BIN/slowdns" -gen-key -privkey-file "$t/server.key" -pubkey-file "$t/server.pub" >/dev/null 2>&1
+	if ! grep -qxE '[0-9a-f]{64}' "$t/server.key" 2>/dev/null; then rm -rf "$t"; error "No pude generar la clave."; fi
+	install -o root -g "$USUARIO" -m 0640 "$t/server.key" "$DIR_ETC/server.key" && install -m 0644 "$t/server.pub" "$DIR_ETC/server.pub"
+	rm -rf "$t"
+	ok "Clave nueva generada."
+}
+
+escribir_conf() {
+	printf '# slowhc: configuración de SlowDNS. Si la cambiás a mano, reiniciá desde el menú.\nDOMINIO=%s\nPUERTO=%s\nIP=%s\n' \
+		"$DOMINIO" "$PUERTO" "$IP" > "$CONF.nuevo" && chmod 0644 "$CONF.nuevo" && mv -f "$CONF.nuevo" "$CONF" \
+		|| error "No pude guardar la configuración."
+}
+
+escribir_unidad() {
+	cat > "$UNIDAD.nuevo" <<EOF || error "No pude escribir el servicio."
+[Unit]
+Description=SlowDNS (slowhc)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=$CONF
+ExecStartPre=+$MENU __reglas poner
+ExecStart=$DIR_BIN/slowdns -udp \${IP}:53 -privkey-file $DIR_ETC/server.key \${DOMINIO} 127.0.0.1:\${PUERTO}
+ExecStopPost=+$MENU __reglas quitar
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+# Encierro: usuario sin privilegios que solo puede abrir el puerto 53 y no puede tocar el sistema.
+User=$USUARIO
+Group=$USUARIO
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	mv -f "$UNIDAD.nuevo" "$UNIDAD" && systemctl daemon-reload || error "No pude registrar el servicio."
+}
+
+reglas() {  # poner | quitar. Lo llama el servicio (como root) al arrancar y al parar.
+	quitar_reglas
+	[ "${1:-}" = poner ] || return 0
+	leer_conf && command -v iptables >/dev/null || return 0
+	local uid c=(-m comment --comment "$MARCA")
+	uid=$(id -u "$USUARIO" 2>/dev/null) || return 0
+	{
+		# Puerto 53 abierto hacia esta IP, por si el firewall lo bloquea.
+		iptables -w 5 -I INPUT 1 -d "$IP" -p udp --dport 53 "${c[@]}" -j ACCEPT
+		# Sin seguimiento de conexiones para el DNS: si no, miles de consultas llenan la tabla del kernel.
+		iptables -w 5 -t raw -I PREROUTING 1 -d "$IP" -p udp --dport 53 "${c[@]}" -j CT --notrack
+		iptables -w 5 -t raw -I OUTPUT 1 -s "$IP" -p udp --sport 53 "${c[@]}" -j CT --notrack
+		# Jaula: el programa solo puede contestar desde el puerto 53 y hablar con el puerto local del túnel.
+		iptables -w 5 -I OUTPUT 1 -m owner --uid-owner "$uid" "${c[@]}" -j REJECT
+		iptables -w 5 -I OUTPUT 1 -o lo -m owner --uid-owner "$uid" "${c[@]}" -j ACCEPT
+		iptables -w 5 -I OUTPUT 1 -s "$IP" -p udp --sport 53 -m owner --uid-owner "$uid" "${c[@]}" -j ACCEPT
+		if command -v ip6tables >/dev/null; then
+			ip6tables -w 5 -I OUTPUT 1 -m owner --uid-owner "$uid" "${c[@]}" -j REJECT
+			ip6tables -w 5 -I OUTPUT 1 -o lo -m owner --uid-owner "$uid" "${c[@]}" -j ACCEPT
+		fi
+	} 2>/dev/null
+	return 0
+}
+
+quitar_reglas() {
+	local cmd tabla lista regla partes
+	for cmd in iptables ip6tables; do
+		command -v "$cmd" >/dev/null || continue
+		for tabla in filter raw; do
+			lista=$("$cmd" -w 5 -t "$tabla" -S 2>/dev/null | grep -E -- "--comment \"?$MARCA\"?( |$)")
+			while read -r regla; do
+				[ -n "$regla" ] || continue
+				read -r -a partes <<< "${regla/#-A /-D }"
+				"$cmd" -w 5 -t "$tabla" "${partes[@]}" 2>/dev/null
+			done <<< "$lista"
+		done
+	done
+	return 0
+}
+
+arrancar() {  # lo deja prendido (también al reiniciar el servidor) y verifica que escuche en IP:53
+	systemctl enable "$SERVICIO" >/dev/null 2>&1
+	systemctl restart "$SERVICIO" 2>/dev/null
+	local intento pid
+	for intento in 1 2 3 4 5 6 7 8; do
+		sleep 1
+		systemctl is-active --quiet "$SERVICIO" || continue
+		pid=$(systemctl show -p MainPID --value "$SERVICIO")
+		ss -Hlunp 'sport = :53' 2>/dev/null | grep -F "$IP:53" | grep -q "pid=$pid," && return 0
+	done
+	aviso "No arrancó bien (intenté $intento veces). Últimas líneas del registro:"
+	journalctl -u "$SERVICIO" -n 15 --no-pager -o cat 2>/dev/null
+	return 1
+}
+
+clave_publica() {
+	if [ -s "$DIR_ETC/server.pub" ]; then tr -d ' \r\n' < "$DIR_ETC/server.pub"; echo; return; fi
+	journalctl -u "$SERVICIO" --no-pager -o cat 2>/dev/null | grep -oE 'pubkey [0-9a-f]{64}' | tail -n1 | cut -d' ' -f2
+}
+
+resumen() {
+	local base=${DOMINIO#*.}
+	echo
+	ok "${B}SlowDNS instalado y andando.${X}"
+	echo
+	echo "${B}Para la app${X}"
+	echo "  Dominio (NS):   $DOMINIO"
+	echo "  Clave pública:  $(clave_publica)"
+	echo
+	echo "${B}Registros DNS en $base${X}  (si usás Cloudflare: nube gris, \"solo DNS\")"
+	echo "  A    slow.$base  →  $(ip_publica "$IP")   (el nombre puede ser otro)"
+	echo "  NS   $DOMINIO  →  slow.$base"
+	echo "  Si ya los tenías de una instalación anterior, no toques nada."
+	echo
+	echo "Menú: ${B}slowhc${X}   ·   Probar que anda: ${B}slowhc probar${X}"
+}
+
+estado() {
+	local st pid con=0
+	if systemctl is-active --quiet "$SERVICIO"; then st="${V}ACTIVO${X}"
+	elif systemctl is-failed --quiet "$SERVICIO"; then st="${R}CON FALLA${X}"
+	else st="${A}DESACTIVADO${X}"; fi
+	pid=$(systemctl show -p MainPID --value "$SERVICIO" 2>/dev/null)
+	if [ -n "$pid" ] && [ "$pid" != 0 ]; then con=$(ss -Htnp state established 2>/dev/null | grep -c "pid=$pid,"); fi
+	echo "${B}SLOWHC · SlowDNS${X}   (menú $VERSION · programa $PROG_VERSION)"
+	echo "  Estado:         $st   conexiones: $con"
+	echo "  Dominio (NS):   $DOMINIO"
+	echo "  IP:             $IP   (túnel a 127.0.0.1:$PUERTO)"
+	echo "  Clave pública:  $(clave_publica)"
+	if systemctl is-failed --quiet "$SERVICIO"; then echo; journalctl -u "$SERVICIO" -n 6 --no-pager -o cat 2>/dev/null; fi
+}
+
+activar() {
+	if arrancar; then ok "Activado. Arranca solo cuando se reinicia el servidor."; else aviso "No arrancó (mirá el registro arriba)."; fi
+}
+
+desactivar() {
+	systemctl disable --now "$SERVICIO" >/dev/null 2>&1
+	ok "Desactivado. No arranca hasta que lo actives de nuevo."
+}
+
+reiniciar() {
+	systemctl is-enabled --quiet "$SERVICIO" 2>/dev/null || { aviso "Está desactivado: usá Activar."; return 0; }
+	if arrancar; then ok "Reiniciado."; else aviso "No arrancó (mirá el registro arriba)."; fi
+}
+
+consulta_dns() {  # servidor a consultar → cuántas de 5 consultas (formato dnstt) respondieron bien
+	local n
+	n=$(python3 -I - "$1" "$DOMINIO" 2>/dev/null <<'PY'
+import base64, os, random, socket, struct, sys, time
+srv, dom = sys.argv[1], sys.argv[2]
+cid = os.urandom(8)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(0.1)
+pend, ok = set(), 0
+
+def recibir(hasta):
+    global ok
+    while time.time() < hasta and pend:
+        try:
+            r = s.recv(4096)
+        except socket.timeout:
+            continue
+        if len(r) < 4:
+            continue
+        tid, fl = struct.unpack(">HH", r[:4])
+        if tid in pend:
+            pend.discard(tid)
+            ok += (fl & 0xF) == 0
+
+for _ in range(5):
+    tid = random.randint(0, 65535)
+    nombre = base64.b32encode(cid + bytes([232]) + os.urandom(8)).decode().rstrip("=").lower() + "." + dom
+    m = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 1)
+    for etiqueta in nombre.split("."):
+        m += bytes([len(etiqueta)]) + etiqueta.encode()
+    m += b"\0" + struct.pack(">HH", 16, 1) + b"\0" + struct.pack(">HHIH", 41, 4096, 0, 0)
+    pend.add(tid)
+    s.sendto(m, (srv, 53))
+    recibir(time.time() + 0.2)
+recibir(time.time() + 5)
+print(ok)
+PY
+)
+	if [ "${n:-0}" -ge 1 ] 2>/dev/null; then printf '%sresponde%s (%s de 5)\n' "$V" "$X" "$n"; return 0; fi
+	printf '%ssin respuesta%s\n' "$R" "$X"; return 1
+}
+
+probar() {
+	systemctl is-active --quiet "$SERVICIO" || { aviso "Está desactivado: activalo primero."; return 0; }
+	command -v python3 >/dev/null || { aviso "Para probar hace falta python3 (apt install python3)."; return 0; }
+	printf 'Directo al servidor (%s):  ' "$IP"; consulta_dns "$IP"
+	printf 'Como la app, por 1.1.1.1:  '
+	consulta_dns 1.1.1.1 || aviso "Si directo anda y por 1.1.1.1 no, revisá los registros A y NS (pueden tardar un rato en propagarse)."
+}
+
+actualizar() {
+	requisitos
+	preparar_tmp
+	echo "Buscando la última versión…"
+	mkdir -p "$TMPD/bin"
+	bajar "$REPO_RAW/slowhc" "$TMPD/slowhc" && bajar "$REPO_RAW/bin/$BIN_NOMBRE" "$TMPD/bin/$BIN_NOMBRE" \
+		|| error "No pude bajar la versión nueva."
+	if cmp -s "$TMPD/slowhc" "$MENU" && cmp -s "$TMPD/bin/$BIN_NOMBRE" "$DIR_BIN/slowdns"; then
+		ok "Ya tenés la última versión (slowhc $VERSION)."; return 0
+	fi
+	bash -n "$TMPD/slowhc" 2>/dev/null || error "La versión nueva vino rota; no cambié nada."
+	trap - EXIT  # la carpeta la usa y la borra la versión nueva
+	exec bash "$TMPD/slowhc" __actualizar "$TMPD"
+}
+
+desinstalar() {
+	confirmar "¿Seguro que querés desinstalar SlowDNS?" n || { echo "No toqué nada."; return 0; }
+	local guardar=0
+	confirmar "¿Guardo la clave para reinstalar con la misma? (así no cambia nada en la app)" s && guardar=1
+	systemctl disable --now "$SERVICIO" >/dev/null 2>&1
+	quitar_reglas
+	rm -f "$UNIDAD"
+	systemctl daemon-reload
+	systemctl reset-failed "$SERVICIO" >/dev/null 2>&1
+	if [ "$guardar" = 1 ] && [ -s "$DIR_ETC/server.key" ]; then
+		install -d -m 0700 "$CLAVE_GUARDADA" && install -m 0600 "$DIR_ETC/server.key" "$CLAVE_GUARDADA/server.key"
+		if [ -s "$DIR_ETC/server.pub" ]; then install -m 0644 "$DIR_ETC/server.pub" "$CLAVE_GUARDADA/server.pub"; fi
+		ok "Clave guardada en $CLAVE_GUARDADA (si reinstalás, el instalador te la ofrece)."
+	fi
+	rm -rf "$DIR_ETC" "$DIR_BIN"
+	userdel "$USUARIO" >/dev/null 2>&1
+	rm -f "$MENU"
+	ok "SlowDNS desinstalado."
+}
+
+instalar() {  # $1 (opcional): carpeta temporal de una actualización, para borrarla al final
+	local habilitado=1
+	requisitos
+	preparar_tmp
+	# shellcheck disable=SC2064  # las rutas se fijan ahora a propósito
+	if [ -n "${1:-}" ]; then trap "rm -rf '$TMPD' '$1'" EXIT; fi
+	traer_archivos
+	if instalado && leer_conf; then
+		systemctl is-enabled --quiet "$SERVICIO" 2>/dev/null || habilitado=0
+		[ "$MANTENER" = 1 ] || echo "Ya estaba instalado: actualizo el programa y el menú, y conservo la configuración y la clave."
+	else
+		MANTENER=0
+		echo "${B}Instalación de SlowDNS (slowhc $VERSION)${X}"
+		configurar
+	fi
+	viejo_slowdns
+	revisar_puerto
+	crear_usuario
+	poner_archivos
+	preparar_clave
+	escribir_conf
+	escribir_unidad
+	if [ "$MANTENER" = 1 ] && [ "$habilitado" = 0 ]; then ok "Actualizado a slowhc $VERSION (sigue desactivado)."; return 0; fi
+	arrancar || error "Quedó instalado pero no arranca (mirá el registro arriba)."
+	if [ "$MANTENER" = 1 ]; then ok "Actualizado a slowhc $VERSION. Menú: slowhc"; else resumen; fi
+}
+
+menu() {
+	local op
+	while :; do
+		leer_conf
+		clear 2>/dev/null || true
+		estado
+		printf '\n  1) Activar\n  2) Desactivar\n  3) Reiniciar\n  4) Probar\n  5) Actualizar\n  6) Desinstalar\n  0) Salir\n\n'
+		read -r -p "Elegí una opción: " op </dev/tty || exit 0
+		echo
+		case "$op" in
+			1) activar ;;
+			2) desactivar ;;
+			3) reiniciar ;;
+			4) probar ;;
+			5) actualizar ;;
+			6) desinstalar; instalado || exit 0 ;;
+			0|s|S|q) exit 0 ;;
+			*) continue ;;
+		esac
+		read -r -p $'\nEnter para volver al menú… ' op </dev/tty || exit 0
+	done
+}
+
+ayuda() {
+	cat <<EOF
+slowhc $VERSION: SlowDNS con menú
+
+  slowhc                abre el menú (si no está instalado, lo instala)
+  slowhc instalar       instala; si ya estaba, reinstala conservando clave y configuración
+  slowhc activar        lo prende y queda prendido aunque se reinicie el servidor
+  slowhc desactivar     lo apaga y no arranca solo
+  slowhc reiniciar
+  slowhc probar         prueba directo y por 1.1.1.1, como la app
+  slowhc estado
+  slowhc actualizar     baja la última versión del repo
+  slowhc desinstalar
+
+Para instalar sin preguntas:
+  --dominio ns.tudominio.com  --puerto 22  --ip 1.2.3.4  --clave /ruta/server.key  --si
+EOF
+}
+
+main() {
+	if [ "${1:-}" = __reglas ]; then reglas "${2:-}"; exit 0; fi
+	local accion="" viejo=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--dominio) ARG_DOMINIO=${2:-}; shift ;;
+			--puerto) ARG_PUERTO=${2:-}; shift ;;
+			--ip) ARG_IP=${2:-}; shift ;;
+			--clave) ARG_CLAVE=${2:-}; shift ;;
+			--si|-y) AUTO=1 ;;
+			-h|--help|ayuda) ayuda; exit 0 ;;
+			__actualizar) accion=__actualizar; viejo=${2:-}; shift ;;
+			instalar|actualizar|activar|desactivar|reiniciar|probar|estado|desinstalar) accion=$1 ;;
+			*) error "No conozco '$1'. Mirá: slowhc --help" ;;
+		esac
+		shift
+	done
+	[ "$(id -u)" = 0 ] || error "Corré slowhc como root."
+	case "$accion" in
+		"") if instalado && leer_conf; then menu; else instalar; fi ;;
+		instalar) instalar ;;
+		__actualizar) MANTENER=1; instalar "$viejo" ;;
+		*)
+			instalado && leer_conf || error "SlowDNS no está instalado. Instalalo con: bash <(curl -fsSL $REPO_RAW/slowhc)"
+			"$accion"
+			;;
+	esac
+}
+
+main "$@"
