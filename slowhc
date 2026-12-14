@@ -7,7 +7,7 @@
 set -uo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/Messsiuuu/slowDNSHC/main"
-VERSION="1.0"
+VERSION="1.1"
 PROG_VERSION="12/12/2026"
 BIN_NOMBRE="slowdns-amd64"
 BIN_SHA256="4b4456d6f8852ddd295c94b1515b3c09e6ba7a1fe29293d496bf3a763b0a71f2"
@@ -21,10 +21,12 @@ CONF=$DIR_ETC/slowhc.conf
 MENU=/usr/local/bin/slowhc
 UNIDAD=/etc/systemd/system/$SERVICIO.service
 CLAVE_GUARDADA=/root/slowhc-clave
+# Tipos de registro DNS que acepta el programa: el índice es el número de -record-type (0 = automático).
+TIPOS=(auto TXT NULL ST FT RX VX TU HC BX LC BO KO TA RU)
 
 AUTO=0 MANTENER=0 TMPD=""
-ARG_DOMINIO="" ARG_PUERTO="" ARG_IP="" ARG_CLAVE=""
-DOMINIO="" PUERTO="" IP=""
+ARG_DOMINIO="" ARG_PUERTO="" ARG_IP="" ARG_CLAVE="" ARG_TIPO=""
+DOMINIO="" PUERTO="" IP="" TIPO=auto
 if [ -t 1 ]; then V=$'\e[32m' R=$'\e[31m' A=$'\e[33m' B=$'\e[1m' X=$'\e[0m'; else V="" R="" A="" B="" X=""; fi
 
 error() { printf '%sError:%s %s\n' "$R" "$X" "$*" >&2; exit 1; }
@@ -52,11 +54,25 @@ instalado() { [ -f "$CONF" ] && [ -f "$UNIDAD" ]; }
 leer_conf() {
 	[ -f "$CONF" ] || return 1
 	local k v
+	TIPO=auto
 	while IFS='=' read -r k v; do
-		case "$k" in DOMINIO) DOMINIO=$v ;; PUERTO) PUERTO=$v ;; IP) IP=$v ;; esac
+		case "$k" in DOMINIO) DOMINIO=$v ;; PUERTO) PUERTO=$v ;; IP) IP=$v ;; TIPO) TIPO=$v ;; esac
 	done < "$CONF"
+	TIPO=$(normalizar_tipo "$TIPO") || TIPO=auto
 	[ -n "$DOMINIO" ] && [ -n "$PUERTO" ] && [ -n "$IP" ]
 }
+
+normalizar_tipo() {  # auto, 0-14 o el nombre (NULL, TXT…) → imprime "auto" o el número; falla si no existe
+	local v=${1^^} i
+	case "$v" in ""|AUTO|0) echo auto; return 0 ;; esac
+	if [[ "$v" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$v))" -ge 1 ] && [ "$((10#$v))" -le 14 ]; then echo "$((10#$v))"; return 0; fi
+	for i in "${!TIPOS[@]}"; do
+		if [ "$i" -gt 0 ] && [ "${TIPOS[$i]}" = "$v" ]; then echo "$i"; return 0; fi
+	done
+	return 1
+}
+
+nombre_tipo() { if [ "$1" = auto ]; then echo "automático (acepta los 14)"; else echo "${TIPOS[$1]}"; fi; }
 
 requisitos() {
 	[ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] || error "Hace falta Linux con systemd."
@@ -132,6 +148,7 @@ configurar() {
 	IP=${ARG_IP:-$(detectar_ip)}
 	[[ "$IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || error "No pude detectar la IP del servidor; pasala con --ip."
 	ip -4 -o addr show | grep -qF " inet $IP/" || error "La IP $IP no está en este servidor."
+	TIPO=$(normalizar_tipo "${ARG_TIPO:-auto}") || error "Tipo de registro inválido: $ARG_TIPO (usá auto o uno de: ${TIPOS[*]:1})"
 }
 
 viejo_slowdns() {  # SlowDNS de otro instalador ocupando el mismo puerto
@@ -196,14 +213,17 @@ preparar_clave() {
 	ok "Clave nueva generada."
 }
 
-escribir_conf() {
-	printf '# slowhc: configuración de SlowDNS. Si la cambiás a mano, reiniciá desde el menú.\nDOMINIO=%s\nPUERTO=%s\nIP=%s\n' \
-		"$DOMINIO" "$PUERTO" "$IP" > "$CONF.nuevo" && chmod 0644 "$CONF.nuevo" && mv -f "$CONF.nuevo" "$CONF" \
-		|| error "No pude guardar la configuración."
+texto_conf() {
+	printf '# slowhc: configuración de SlowDNS. Si la cambiás a mano, reiniciá desde el menú.\nDOMINIO=%s\nPUERTO=%s\nIP=%s\nTIPO=%s\n' \
+		"$DOMINIO" "$PUERTO" "$IP" "$TIPO"
 }
 
-escribir_unidad() {
-	cat > "$UNIDAD.nuevo" <<EOF || error "No pude escribir el servicio."
+escribir_conf() {
+	texto_conf > "$CONF.nuevo" && chmod 0644 "$CONF.nuevo" && mv -f "$CONF.nuevo" "$CONF" || error "No pude guardar la configuración."
+}
+
+texto_unidad() {
+	cat <<EOF
 [Unit]
 Description=SlowDNS (slowhc)
 After=network-online.target
@@ -212,7 +232,7 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=$CONF
 ExecStartPre=+$MENU __reglas poner
-ExecStart=$DIR_BIN/slowdns -udp \${IP}:53 -privkey-file $DIR_ETC/server.key \${DOMINIO} 127.0.0.1:\${PUERTO}
+ExecStart=$DIR_BIN/slowdns -udp \${IP}:53 -privkey-file $DIR_ETC/server.key -record-type \${TIPO} \${DOMINIO} 127.0.0.1:\${PUERTO}
 ExecStopPost=+$MENU __reglas quitar
 Restart=on-failure
 RestartSec=5s
@@ -240,7 +260,10 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 EOF
-	mv -f "$UNIDAD.nuevo" "$UNIDAD" && systemctl daemon-reload || error "No pude registrar el servicio."
+}
+
+escribir_unidad() {
+	texto_unidad > "$UNIDAD.nuevo" && mv -f "$UNIDAD.nuevo" "$UNIDAD" && systemctl daemon-reload || error "No pude registrar el servicio."
 }
 
 reglas() {  # poner | quitar. Lo llama el servicio (como root) al arrancar y al parar.
@@ -311,6 +334,7 @@ resumen() {
 	echo "${B}Para la app${X}"
 	echo "  Dominio (NS):   $DOMINIO"
 	echo "  Clave pública:  $(clave_publica)"
+	echo "  Tipo:           $(nombre_tipo "$TIPO")   (se cambia desde el menú)"
 	echo
 	echo "${B}Registros DNS en $base${X}  (si usás Cloudflare: nube gris, \"solo DNS\")"
 	echo "  A    slow.$base  →  $(ip_publica "$IP")   (el nombre puede ser otro)"
@@ -331,6 +355,7 @@ estado() {
 	echo "  Estado:         $st   conexiones: $con"
 	echo "  Dominio (NS):   $DOMINIO"
 	echo "  IP:             $IP   (túnel a 127.0.0.1:$PUERTO)"
+	echo "  Tipo:           $(nombre_tipo "$TIPO")"
 	echo "  Clave pública:  $(clave_publica)"
 	if systemctl is-failed --quiet "$SERVICIO"; then echo; journalctl -u "$SERVICIO" -n 6 --no-pager -o cat 2>/dev/null; fi
 }
@@ -349,18 +374,44 @@ reiniciar() {
 	if arrancar; then ok "Reiniciado."; else aviso "No arrancó (mirá el registro arriba)."; fi
 }
 
-consulta_dns() {  # servidor a consultar → cuántas de 5 consultas (formato dnstt) respondieron bien
-	local n
-	n=$(python3 -I - "$1" "$DOMINIO" 2>/dev/null <<'PY'
+elegir_tipo() {
+	local op i
+	echo "Tipo de registro DNS. Ahora: $(nombre_tipo "$TIPO")"
+	echo "   0) automático: acepta los 14 y la app elige (en HTTP Custom: Automatic)"
+	for i in $(seq 1 14); do printf '  %2d) %-5s' "$i" "${TIPOS[$i]}"; [ $((i % 5)) = 0 ] && echo; done; echo
+	aviso "Con uno solo, los usuarios que usen otro tipo dejan de conectar hasta que lo cambien en la app."
+	read -r -p "Elegí uno (Enter para dejarlo como está): " op </dev/tty || return 0
+	[ -n "$op" ] && cambiar_tipo "$op"
+	return 0
+}
+
+cambiar_tipo() {  # auto, número o nombre
+	local nuevo
+	nuevo=$(normalizar_tipo "$1") || { aviso "No existe el tipo '$1'. Usá auto o uno de: ${TIPOS[*]:1}"; return 1; }
+	if [ "$nuevo" = "$TIPO" ]; then ok "Ya estaba en $(nombre_tipo "$TIPO")."; return 0; fi
+	TIPO=$nuevo
+	escribir_conf
+	cmp -s <(texto_unidad) "$UNIDAD" || escribir_unidad
+	if systemctl is-active --quiet "$SERVICIO"; then
+		if arrancar; then ok "Tipo cambiado a $(nombre_tipo "$TIPO"). Los usuarios conectados vuelven en unos minutos."
+		else aviso "No arrancó (mirá el registro arriba)."; fi
+	else
+		ok "Tipo cambiado a $(nombre_tipo "$TIPO"). Se aplica cuando lo actives."
+	fi
+}
+
+consulta_dns() {  # servidor, tipo de consulta (16 TXT, 10 NULL) → cuántas de 5 consultas (formato dnstt) respondieron bien
+	local r ok_ total
+	r=$(python3 -I - "$1" "$DOMINIO" "$2" 2>/dev/null <<'PY'
 import base64, os, random, socket, struct, sys, time
-srv, dom = sys.argv[1], sys.argv[2]
+srv, dom, qtype = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cid = os.urandom(8)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(0.1)
-pend, ok = set(), 0
+pend, ok, total = set(), 0, 0
 
 def recibir(hasta):
-    global ok
+    global ok, total
     while time.time() < hasta and pend:
         try:
             r = s.recv(4096)
@@ -371,6 +422,7 @@ def recibir(hasta):
         tid, fl = struct.unpack(">HH", r[:4])
         if tid in pend:
             pend.discard(tid)
+            total += 1
             ok += (fl & 0xF) == 0
 
 for _ in range(5):
@@ -379,24 +431,32 @@ for _ in range(5):
     m = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 1)
     for etiqueta in nombre.split("."):
         m += bytes([len(etiqueta)]) + etiqueta.encode()
-    m += b"\0" + struct.pack(">HH", 16, 1) + b"\0" + struct.pack(">HHIH", 41, 4096, 0, 0)
+    m += b"\0" + struct.pack(">HH", qtype, 1) + b"\0" + struct.pack(">HHIH", 41, 4096, 0, 0)
     pend.add(tid)
     s.sendto(m, (srv, 53))
     recibir(time.time() + 0.2)
 recibir(time.time() + 5)
-print(ok)
+print(ok, total)
 PY
 )
-	if [ "${n:-0}" -ge 1 ] 2>/dev/null; then printf '%sresponde%s (%s de 5)\n' "$V" "$X" "$n"; return 0; fi
+	read -r ok_ total <<< "${r:-0 0}"
+	if [ "${ok_:-0}" -ge 1 ] 2>/dev/null; then printf '%sresponde%s (%s de 5)\n' "$V" "$X" "$ok_"; return 0; fi
+	if [ "${total:-0}" -ge 1 ] 2>/dev/null; then printf '%scontesta%s, pero rechaza la consulta de prueba\n' "$A" "$X"; return 0; fi
 	printf '%ssin respuesta%s\n' "$R" "$X"; return 1
 }
 
 probar() {
 	systemctl is-active --quiet "$SERVICIO" || { aviso "Está desactivado: activalo primero."; return 0; }
 	command -v python3 >/dev/null || { aviso "Para probar hace falta python3 (apt install python3)."; return 0; }
-	printf 'Directo al servidor (%s):  ' "$IP"; consulta_dns "$IP"
+	local q=16
+	case "$TIPO" in
+		2) q=10 ;;
+		auto|1) q=16 ;;
+		*) aviso "Con el tipo $(nombre_tipo "$TIPO") la prueba solo ve si el servidor contesta; para probarlo bien, conectate con la app." ;;
+	esac
+	printf 'Directo al servidor (%s):  ' "$IP"; consulta_dns "$IP" "$q"
 	printf 'Como la app, por 1.1.1.1:  '
-	consulta_dns 1.1.1.1 || aviso "Si directo anda y por 1.1.1.1 no, revisá los registros A y NS (pueden tardar un rato en propagarse)."
+	consulta_dns 1.1.1.1 "$q" || aviso "Si directo anda y por 1.1.1.1 no, revisá los registros A y NS (pueden tardar un rato en propagarse)."
 }
 
 actualizar() {
@@ -443,6 +503,14 @@ instalar() {  # $1 (opcional): carpeta temporal de una actualización, para borr
 	traer_archivos
 	if instalado && leer_conf; then
 		systemctl is-enabled --quiet "$SERVICIO" 2>/dev/null || habilitado=0
+		if [ -n "$ARG_TIPO" ]; then TIPO=$(normalizar_tipo "$ARG_TIPO") || error "Tipo de registro inválido: $ARG_TIPO"; fi
+		if [ "$MANTENER" = 1 ] && cmp -s "$TMPD/slowdns" "$DIR_BIN/slowdns" \
+			&& cmp -s <(texto_conf) "$CONF" && cmp -s <(texto_unidad) "$UNIDAD"; then
+			# Solo cambió el menú: se reemplaza sin reiniciar el servicio, así no se corta a nadie.
+			install -m 0755 "$TMPD/slowhc" "$MENU.nuevo" && mv -f "$MENU.nuevo" "$MENU" || error "No pude instalar el menú."
+			ok "Actualizado a slowhc $VERSION sin reiniciar el servicio."
+			return 0
+		fi
 		[ "$MANTENER" = 1 ] || echo "Ya estaba instalado: actualizo el programa y el menú, y conservo la configuración y la clave."
 	else
 		MANTENER=0
@@ -467,7 +535,7 @@ menu() {
 		leer_conf
 		clear 2>/dev/null || true
 		estado
-		printf '\n  1) Activar\n  2) Desactivar\n  3) Reiniciar\n  4) Probar\n  5) Actualizar\n  6) Desinstalar\n  0) Salir\n\n'
+		printf '\n  1) Activar\n  2) Desactivar\n  3) Reiniciar\n  4) Probar\n  5) Tipo de registro DNS\n  6) Actualizar\n  7) Desinstalar\n  0) Salir\n\n'
 		read -r -p "Elegí una opción: " op </dev/tty || exit 0
 		echo
 		case "$op" in
@@ -475,8 +543,9 @@ menu() {
 			2) desactivar ;;
 			3) reiniciar ;;
 			4) probar ;;
-			5) actualizar ;;
-			6) desinstalar; instalado || exit 0 ;;
+			5) elegir_tipo ;;
+			6) actualizar ;;
+			7) desinstalar; instalado || exit 0 ;;
 			0|s|S|q) exit 0 ;;
 			*) continue ;;
 		esac
@@ -494,12 +563,13 @@ slowhc $VERSION: SlowDNS con menú
   slowhc desactivar     lo apaga y no arranca solo
   slowhc reiniciar
   slowhc probar         prueba directo y por 1.1.1.1, como la app
+  slowhc tipo NULL      tipo de registro DNS: auto (los 14) o uno solo: ${TIPOS[*]:1}
   slowhc estado
   slowhc actualizar     baja la última versión del repo
   slowhc desinstalar
 
 Para instalar sin preguntas:
-  --dominio ns.tudominio.com  --puerto 22  --ip 1.2.3.4  --clave /ruta/server.key  --si
+  --dominio ns.tudominio.com  --puerto 22  --tipo auto  --ip 1.2.3.4  --clave /ruta/server.key  --si
 EOF
 }
 
@@ -512,9 +582,11 @@ main() {
 			--puerto) ARG_PUERTO=${2:-}; shift ;;
 			--ip) ARG_IP=${2:-}; shift ;;
 			--clave) ARG_CLAVE=${2:-}; shift ;;
+			--tipo) ARG_TIPO=${2:-}; shift ;;
 			--si|-y) AUTO=1 ;;
 			-h|--help|ayuda) ayuda; exit 0 ;;
 			__actualizar) accion=__actualizar; viejo=${2:-}; shift ;;
+			tipo) accion=tipo; if [ -n "${2:-}" ] && [[ "$2" != -* ]]; then ARG_TIPO=$2; shift; fi ;;
 			instalar|actualizar|activar|desactivar|reiniciar|probar|estado|desinstalar) accion=$1 ;;
 			*) error "No conozco '$1'. Mirá: slowhc --help" ;;
 		esac
@@ -527,7 +599,11 @@ main() {
 		__actualizar) MANTENER=1; instalar "$viejo" ;;
 		*)
 			instalado && leer_conf || error "SlowDNS no está instalado. Instalalo con: bash <(curl -fsSL $REPO_RAW/slowhc)"
-			"$accion"
+			if [ "$accion" = tipo ]; then
+				if [ -n "$ARG_TIPO" ]; then cambiar_tipo "$ARG_TIPO"; else elegir_tipo; fi
+			else
+				"$accion"
+			fi
 			;;
 	esac
 }

@@ -34,7 +34,9 @@ En la app van el dominio `ns.tudominio.com` y la clave pública.
 
 El servidor acepta 14 tipos: **TXT**, **NULL**, **ST**, **FT**, **RX**, **VX**, **TU**, **HC**, **BX**, **LC**, **BO**, **KO**, **TA** y **RU**.
 
-En HTTP Custom elegí **Automatic** para que encuentre uno que ande, o probá uno en particular.
+Por defecto los acepta todos: en HTTP Custom elegí **Automatic** para que encuentre uno que ande, o probá uno en particular.
+
+Si querés que el servidor use uno solo, cambialo desde el menú (**Tipo de registro DNS**) o con `slowhc tipo NULL`. Ojo: los usuarios que usen otro tipo dejan de conectar hasta que lo cambien en la app. Para volver a aceptar todos: `slowhc tipo auto`.
 
 ## Menú
 
@@ -44,17 +46,19 @@ Escribí `slowhc` en el servidor:
 SLOWHC · SlowDNS
   Estado:         ACTIVO   conexiones: 3
   Dominio (NS):   ns.tudominio.com
+  Tipo:           automático (acepta los 14)
 
   1) Activar
   2) Desactivar
   3) Reiniciar
   4) Probar
-  5) Actualizar
-  6) Desinstalar
+  5) Tipo de registro DNS
+  6) Actualizar
+  7) Desinstalar
   0) Salir
 ```
 
-Todo anda también sin menú: `slowhc activar`, `slowhc desactivar`, `slowhc probar`, `slowhc --help`.
+Todo anda también sin menú: `slowhc activar`, `slowhc desactivar`, `slowhc probar`, `slowhc tipo NULL`, `slowhc --help`.
 
 ## Si ya tenías otro SlowDNS
 
